@@ -54,7 +54,7 @@ def _is_bilibili_url(text: str) -> bool:
 class AudioMediaCog(commands.Cog):
     """Play local sound files and, when it is available, Bilibili audio links."""
 
-    def __init__(self, songs_dir: Path, bili_audio: BiliAudio | None = None) -> None:
+    def __init__(self, songs_dir: Path, bili_audio: "BiliAudio | None" = None) -> None:
         """Create the cog and scan the local songs.
 
         Args:

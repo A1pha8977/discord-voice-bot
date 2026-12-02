@@ -45,7 +45,7 @@ class MyBot(commands.Bot):
             raise ValueError("no tts provider api key")
         return tts_clients
 
-    def _create_bili_audio(self) -> BiliAudio | None:
+    def _create_bili_audio(self) -> "BiliAudio | None":
         """Create the Bilibili downloader, or None when it is unavailable.
 
         A bot without the downloader still plays local sounds and refuses the
