@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -7,18 +8,49 @@ from unittest.mock import AsyncMock, Mock, mock_open, patch
 
 from discord import AudioSource, ClientException, Interaction, Member, VoiceClient
 
-from cogs.audio_media.audio_media_cog import AudioMediaCog
+from cogs.audio_media.audio_media_cog import AudioMediaCog, _is_bilibili_url
+from services.bili_audio.bili_audio import BiliAudio, BiliAudioError
+from services.discord_audio_source.audio_file_source import AudioFileSource
 from services.voice_manager.errors import VoiceManagerQueueFullError
 from services.voice_manager.playback_item import PlaybackItem, PlaybackStatus
 from services.voice_manager.playback_voice_client import PlaybackVoiceClient
 
 
+def _bili_audio() -> Mock:
+    return Mock(spec=BiliAudio)
+
+
+class BilibiliUrlTests(unittest.TestCase):
+    def test_matches_the_bilibili_hosts(self) -> None:
+        for url in (
+            "https://www.bilibili.com/video/BV1xx",
+            "https://bilibili.com/video/BV1xx",
+            "https://m.bilibili.com/video/BV1xx",
+            "http://b23.tv/abcdef",
+            "https://www.bilibili.tv/en/video/1",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(_is_bilibili_url(url))
+
+    def test_rejects_other_text(self) -> None:
+        for text in (
+            "hir😀-line",
+            "bilibili.com/video/BV1xx",
+            "https://www.youtube.com/watch?v=1",
+            "https://notbilibili.com/video/BV1xx",
+            "https://bilibili.com.evil.test/video/BV1xx",
+            "ftp://www.bilibili.com/video/BV1xx",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(_is_bilibili_url(text))
+
+
 class AudioMediaAutocompleteTests(unittest.IsolatedAsyncioTestCase):
     async def _complete(self, names: list[str], current: str):
         with patch.object(AudioMediaCog, "_discover_songs"):
-            cog = AudioMediaCog(Path("."))
+            cog = AudioMediaCog(Path("."), _bili_audio())
         cog._songs.update({name: Path(name) for name in names})
-        callback = cog.play._params["sound_name"].autocomplete
+        callback = cog.play._params["song_or_url"].autocomplete
         assert callback is not None
         return await callback(cog, Mock(spec=Interaction), current)
 
@@ -67,8 +99,10 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         self.task = Mock(spec=PlaybackItem)
         self.task.status.return_value = PlaybackStatus.WAITING
         self.client.plan.return_value = self.task
+        self.downloader = _bili_audio()
+        self.bili_source = Mock(spec=AudioFileSource)
         with patch.object(AudioMediaCog, "_discover_songs"):
-            self.cog = AudioMediaCog(Path("songs"))
+            self.cog = AudioMediaCog(Path("songs"), self.downloader)
         self.cog._songs["test"] = Path("songs/test.mp3")
         self.source = Mock(spec=AudioSource)
         self.source.is_opus.return_value = False
@@ -102,6 +136,112 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
             self.cog.play.callback,
         )
         await callback(self.cog, self.interaction, "test")
+
+    async def _play_url(
+        self, url: str = "https://www.bilibili.com/video/BV1xx"
+    ) -> None:
+        callback = cast(
+            Callable[[AudioMediaCog, Interaction, str], Awaitable[None]],
+            self.cog.play.callback,
+        )
+        await callback(self.cog, self.interaction, url)
+
+    def _download_returns(self, result: object = None) -> None:
+        future = asyncio.get_running_loop().create_future()
+        if isinstance(result, BaseException):
+            future.set_exception(result)
+        else:
+            future.set_result(self.bili_source if result is None else result)
+        self.downloader.fetch.return_value = future
+
+    async def test_bilibili_url_is_downloaded_and_planned(self) -> None:
+        self._download_returns()
+
+        await self._play_url()
+
+        self.downloader.fetch.assert_called_once_with(
+            "https://www.bilibili.com/video/BV1xx"
+        )
+        self.factory.assert_not_called()
+        self.client.plan.assert_called_once()
+        source, spec = self.client.plan.call_args.args
+        self.assertIs(source, self.bili_source)
+        self.assertEqual(spec.kind, "audio")
+        self.assertEqual(
+            spec.name,
+            f"{self.interaction.user.display_name}: "
+            "https://www.bilibili.com/video/BV1xx",
+        )
+        self.interaction.edit_original_response.assert_awaited_once_with(
+            content="Audio planned"
+        )
+        self.bili_source.cleanup.assert_not_called()
+
+    async def test_bilibili_download_error_is_reported(self) -> None:
+        self._download_returns(BiliAudioError("[generic] 'bad' is not a valid URL"))
+
+        with self.assertLogs("cogs.audio_media.audio_media_cog", level="WARNING"):
+            await self._play_url("https://b23.tv/bad")
+
+        self.interaction.edit_original_response.assert_awaited_once_with(
+            content=("Failed to download the audio: [generic] 'bad' is not a valid URL")
+        )
+        self.client.plan.assert_not_called()
+
+    async def test_bilibili_queue_full_cleans_the_downloaded_file(self) -> None:
+        self._download_returns()
+        self.client.plan.side_effect = VoiceManagerQueueFullError()
+
+        await self._play_url()
+
+        self.interaction.edit_original_response.assert_awaited_once_with(
+            content="The audio queue is full."
+        )
+        self.bili_source.cleanup.assert_called_once()
+
+    async def test_bilibili_plan_failure_cleans_the_downloaded_file(self) -> None:
+        self._download_returns()
+        self.client.plan.side_effect = RuntimeError("playback voice client is closed")
+
+        with self.assertLogs("cogs.audio_media.audio_media_cog", level="ERROR"):
+            await self._play_url()
+
+        self.interaction.edit_original_response.assert_awaited_once_with(
+            content="Failed to plan audio."
+        )
+        self.bili_source.cleanup.assert_called_once()
+
+    async def test_bilibili_url_is_rejected_without_the_downloader(self) -> None:
+        self.cog._bili_audio = None
+
+        await self._play_url()
+
+        self.interaction.response.send_message.assert_awaited_once_with(
+            "Bilibili playback is not available", ephemeral=True
+        )
+        self.downloader.fetch.assert_not_called()
+
+    async def test_local_sound_still_plays_without_the_downloader(self) -> None:
+        self.cog._bili_audio = None
+
+        await self._play()
+
+        self.client.plan.assert_called_once()
+        self.interaction.edit_original_response.assert_awaited_once_with(
+            content="Audio planned"
+        )
+
+    async def test_unload_without_the_downloader(self) -> None:
+        self.cog._bili_audio = None
+
+        await self.cog.cog_unload()
+
+        self.downloader.cleanup.assert_not_called()
+
+    async def test_unload_cleans_the_download_directory(self) -> None:
+        await self.cog.cog_unload()
+
+        self.downloader.cleanup.assert_called_once()
 
     async def _reload(self) -> None:
         callback = cast(
