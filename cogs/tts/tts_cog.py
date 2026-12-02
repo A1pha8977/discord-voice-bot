@@ -6,7 +6,7 @@ import discord
 from discord import Member, app_commands
 from discord.ext import commands
 
-from cogs.tts._internal.audio_reader_source import PCMAudioReaderSource
+from services.discord_audio_source.audio_reader_source import PCMAudioReaderSource
 from services.tts.tts_client import TTSClient
 from services.tts.tts_config import TTSConfig
 from services.tts.tts_config_loader import load_tts_configs
@@ -16,8 +16,8 @@ from services.voice_manager.playback_item import (
     PlaybackSpec,
     PlaybackStatus,
 )
-from services.voice_manager.voice_manager import VoiceManager
-from utils.audio.audio_format import AudioFormatType
+from services.voice_manager.playback_voice_client import get_playback_client
+from utils.audio.audio_format import AudioCodec
 from utils.config.json_loader import ConfigError
 
 _logger = logging.getLogger(__name__)
@@ -30,7 +30,6 @@ class TTSCog(commands.Cog):
         self,
         tts_clients: list[TTSClient],
         tts_config_path: Path,
-        voice_manager: VoiceManager,
     ) -> None:
         """Create the cog that plays synthesized speech on request.
 
@@ -38,7 +37,6 @@ class TTSCog(commands.Cog):
             tts_clients: Clients used to synthesize speech, one per provider.
             tts_config_path: File listing the available voices. The first
                 usable entry is the default for users without a selection.
-            voice_manager: Queue that plays the produced audio in voice channels.
 
         Raises:
             ValueError: No client is available or two clients serve the same
@@ -57,7 +55,6 @@ class TTSCog(commands.Cog):
             tts_config_path, provider_to_tts_client
         )
         self._tts_config_path = tts_config_path
-        self._voice_manager = voice_manager
         self._provider_to_tts_client = provider_to_tts_client
         self._name_to_tts_config = name_to_tts_config
         self._default_tts_config = next(iter(name_to_tts_config.values()))
@@ -77,8 +74,8 @@ class TTSCog(commands.Cog):
                 f"/{self.tts.name} is only available in guild", ephemeral=True
             )
             return
-        bot_voice_client = interaction.guild.voice_client
-        if not bot_voice_client:
+        playback_client = get_playback_client(interaction.guild)
+        if playback_client is None:
             await interaction.response.send_message(
                 "The bot is not in a voice channel", ephemeral=True
             )
@@ -119,24 +116,27 @@ class TTSCog(commands.Cog):
             return
 
         audio_format = audio_reader.format()
-        if audio_format.type != AudioFormatType.PCM:
+        if audio_format.codec is not AudioCodec.PCM:
             _logger.error(
-                "TTS voice produced an unsupported format: guild=%s playback=%s format=%s",
+                "TTS voice produced an unsupported format: guild=%s playback=%s codec=%s container=%s",
                 guild_name,
                 spec.name,
-                audio_format.type.value,
+                audio_format.codec.value,
+                audio_format.container.value,
             )
             await audio_reader.read_close()
             await interaction.edit_original_response(
-                content=f"unsupported audio format: {audio_format.type.value}"
+                content=(
+                    "unsupported audio format: "
+                    f"{audio_format.container.value}/{audio_format.codec.value}"
+                )
             )
             return
         source: PCMAudioReaderSource | None = None
         try:
             source = PCMAudioReaderSource(audio_reader)
-            task = self._voice_manager.plan(
+            task = playback_client.plan(
                 source,
-                interaction,
                 spec,
                 before_play_callback=lambda task: _logger.info(
                     "TTS playback starting: guild=%s playback=%s",
@@ -201,11 +201,17 @@ class TTSCog(commands.Cog):
                 f"/{self.volume_tts.name} is only available in guild", ephemeral=True
             )
             return
+        playback_client = get_playback_client(interaction.guild)
+        if playback_client is None:
+            await interaction.response.send_message(
+                "The bot is not in a voice channel", ephemeral=True
+            )
+            return
         if volume is None:
-            current = self._voice_manager.get_volume(interaction, _TTS_KIND)
+            current = playback_client.get_volume(_TTS_KIND)
             await interaction.response.send_message(f"TTS volume is {current:.0%}")
             return
-        self._voice_manager.set_volume(interaction, _TTS_KIND, volume / 100)
+        playback_client.set_volume(_TTS_KIND, volume / 100)
         await interaction.response.send_message(f"TTS volume set to {volume}%")
 
     @app_commands.command(name="voice")

@@ -7,7 +7,12 @@ import msgpack
 
 from services.tts.tts_client import TTSClient
 from services.tts.tts_config import TTSConfig
-from utils.audio.audio_format import AudioFormat, AudioFormatType
+from utils.audio.audio_format import (
+    AudioCodec,
+    AudioContainer,
+    AudioFormat,
+    PCMSampleFormat,
+)
 from utils.audio.audio_reader import AudioReader
 from utils.audio.audio_stream import AudioStream
 from utils.audio.audio_writer import AudioWriter
@@ -316,25 +321,30 @@ class FishAudioTTSConfig(TTSConfig):
         """Return the layout of the audio produced by this configuration.
 
         The sample rate is the requested one, or the format default of 44100 Hz
-        for wav, pcm and mp3 and 48000 Hz for opus. Raw and containerized PCM
-        report 16-bit samples; compressed formats leave the sample width unset.
+        for wav, pcm and mp3 and 48000 Hz for opus. WAV and raw PCM carry 16-bit
+        signed little-endian samples; raw PCM has no container that could
+        describe its rate and channel count. Compressed formats carry no sample
+        format, and Opus is Ogg encapsulated.
         """
-        format_type = AudioFormatType(self._format)
-        format_default_sample_rate = {
-            AudioFormatType.PCM: 44100,
-            AudioFormatType.WAV: 44100,
-            AudioFormatType.MP3: 44100,
-            AudioFormatType.OPUS: 48000,
+        descriptions: dict[
+            str, tuple[AudioCodec, AudioContainer, PCMSampleFormat | None, int]
+        ] = {
+            "pcm": (AudioCodec.PCM, AudioContainer.NONE, PCMSampleFormat.S16LE, 44100),
+            "wav": (AudioCodec.PCM, AudioContainer.WAV, PCMSampleFormat.S16LE, 44100),
+            "mp3": (AudioCodec.MP3, AudioContainer.NONE, None, 44100),
+            "opus": (AudioCodec.OPUS, AudioContainer.OGG, None, 48000),
         }
+        codec, container, sample_format, default_sample_rate = descriptions[
+            self._format
+        ]
         return AudioFormat(
-            type=format_type,
+            codec=codec,
+            container=container,
             sample_rate=self._sample_rate
             if self._sample_rate is not None
-            else format_default_sample_rate[format_type],
+            else default_sample_rate,
             channels=1,
-            sample_width=2
-            if format_type in {AudioFormatType.PCM, AudioFormatType.WAV}
-            else None,
+            sample_format=sample_format,
         )
 
     def voice_name(self) -> str:

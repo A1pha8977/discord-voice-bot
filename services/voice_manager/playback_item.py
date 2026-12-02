@@ -9,13 +9,12 @@ from enum import Enum, IntEnum, auto
 from typing import Protocol
 
 from discord import VoiceClient
-from discord.interactions import Interaction
 
 from services.voice_manager._internal.playback_audio_source import (
     PlaybackAudioSource,
     ReadyCallback,
 )
-from services.voice_manager.errors import VoiceChannelDisconnected, VoiceClientError
+from services.voice_manager.errors import VoiceClientError
 
 
 class PlaybackPriority(IntEnum):
@@ -78,7 +77,7 @@ class PlaybackStatus(Enum):
 
 
 class PlaybackHandle(Protocol):
-    """The playback API exposed to callers of ``VoiceManager.plan()``.
+    """The playback API exposed to callers of ``PlaybackVoiceClient.plan()``.
 
     Callers inspect and cancel a playback; the state machine methods of
     ``PlaybackItem`` stay out of this protocol on purpose.
@@ -108,48 +107,33 @@ class PlaybackItem(PlaybackHandle):
     end it. A terminal state releases the source exactly once.
 
     Callers receive the item as ``PlaybackHandle``; the remaining methods drive
-    the state machine and belong to ``GuildPlayback``. State is read and changed
-    on the event loop thread that owns the item, while ``read`` runs on the
-    Discord player thread.
+    the state machine and belong to ``PlaybackVoiceClient``. State is read and
+    changed on the event loop thread that owns the item, while ``read`` runs on
+    the Discord player thread.
     """
 
     def __init__(
         self,
         audio: PlaybackAudioSource,
-        interaction: Interaction,
         spec: PlaybackSpec,
         *,
         before_play_callback: Callable[[PlaybackHandle], None] | None = None,
         failed_callback: Callable[[PlaybackHandle], None] | None = None,
         finished_callback: Callable[[PlaybackHandle], None] | None = None,
     ) -> None:
-        """Bind one source to the guild and voice channel of ``interaction``.
+        """Bind one source to one playback request.
 
         Args:
             audio: Source owned by the item until a terminal state releases it.
-            interaction: Interaction whose guild and voice client play the
-                audio. The channel joined at construction is remembered and
-                checked again on every ``play``.
             spec: Kind and priority described by the submitter of the playback.
             before_play_callback: Called on the owning loop right before the
                 source is submitted, once per item.
             failed_callback: Called when the item enters ``FAILED``.
             finished_callback: Called when the item enters ``FINISHED``.
-
-        Raises:
-            ValueError: The interaction has no guild or the guild has no voice
-                client.
         """
-        if interaction.guild is None:
-            raise ValueError("guild must not be none")
-        if interaction.guild.voice_client is None:
-            raise ValueError("voice_client must not be none")
 
         self._audio = audio
-        self._interaction = interaction
         self.spec = spec
-        self._guild_id = interaction.guild.id
-        self._voice_channel = interaction.guild.voice_client.channel
         self._status = PlaybackStatus.WAITING
         self._failed_reason: BaseException | None = None
         self._voice_client: VoiceClient | None = None
@@ -228,13 +212,17 @@ class PlaybackItem(PlaybackHandle):
         finally:
             self._cleanup()
 
-    def play(self) -> None:
+    def play(self, voice_client: VoiceClient) -> None:
         """Start playback and return after submitting the source to the client.
 
         A waiting item runs ``before_play_callback`` once, before the source is
         submitted. An interrupted item continues through the same upstream
         source without running the callback again. The source must be ready, so
         the player never starts on an upstream without audio.
+
+        Args:
+            voice_client: Client that receives the source and reports its end
+                through the ``after`` callback.
 
         Raises:
             RuntimeError: The source is not ready, or the item is neither waiting
@@ -246,17 +234,6 @@ class PlaybackItem(PlaybackHandle):
             raise RuntimeError(
                 f"play is only supported when audio is waiting or interrupted got {self._status}"
             )
-
-        assert self._interaction.guild is not None
-        voice_client = self._interaction.guild.voice_client
-        if voice_client is None or voice_client.channel != self._voice_channel:
-            self.fail(VoiceChannelDisconnected())
-            return
-        if not isinstance(voice_client, VoiceClient):
-            self.fail(
-                TypeError("expected interaction.guild.voice_client is VoiceClient")
-            )
-            return
 
         loop = asyncio.get_running_loop()
 
@@ -274,28 +251,28 @@ class PlaybackItem(PlaybackHandle):
         self._status = PlaybackStatus.PLAYING
         return
 
-    def pause(self) -> None:
-        """Pause the submitted source and mark the playback as paused.
+    def mark_paused(self) -> None:
+        """Mark a playing item as paused after its client paused the player.
 
         Raises:
-            RuntimeError: The item is not currently playing.
+            RuntimeError: The item is not playing.
         """
         if self._status != PlaybackStatus.PLAYING:
-            raise RuntimeError("pause is only supported when audio playing")
-        assert self._voice_client is not None
-        self._voice_client.pause()
+            raise RuntimeError(
+                f"mark_paused is only supported when audio playing got {self._status}"
+            )
         self._status = PlaybackStatus.PAUSED
 
-    def resume(self) -> None:
-        """Resume a paused source and mark the playback as playing.
+    def mark_playing(self) -> None:
+        """Mark a paused item as playing after its client resumed the player.
 
         Raises:
-            RuntimeError: The item is not currently paused.
+            RuntimeError: The item is not paused.
         """
         if self._status != PlaybackStatus.PAUSED:
-            raise RuntimeError("resume is only supported when audio is paused")
-        assert self._voice_client is not None
-        self._voice_client.resume()
+            raise RuntimeError(
+                f"mark_playing is only supported when audio paused got {self._status}"
+            )
         self._status = PlaybackStatus.PLAYING
 
     def interrupt(self) -> None:

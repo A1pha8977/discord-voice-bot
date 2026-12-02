@@ -22,6 +22,7 @@ class Audio(ABC):
         object is created, so reading it is a pure in-memory access.
 
         Returns:
-            The layout describing sample rate, channel count and sample width.
+            The layout describing the codec, the container and the PCM sample
+            format.
         """
         raise NotImplementedError

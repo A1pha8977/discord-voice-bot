@@ -3,17 +3,18 @@ from itertools import islice
 from pathlib import Path
 
 import discord
-from discord import FFmpegPCMAudio, Member, app_commands
+from discord import Member, app_commands
 from discord.ext import commands
 
 from cogs.audio_media._internal.songs import Songs
+from services.discord_audio_source.audio_file_source import AudioFileSource
 from services.voice_manager.errors import VoiceManagerQueueFullError
 from services.voice_manager.playback_item import (
     PlaybackPriority,
     PlaybackSpec,
     PlaybackStatus,
 )
-from services.voice_manager.voice_manager import VoiceManager
+from services.voice_manager.playback_voice_client import get_playback_client
 
 _logger = logging.getLogger(__name__)
 
@@ -21,8 +22,7 @@ _AUDIO_KIND = "audio"
 
 
 class AudioMediaCog(commands.Cog):
-    def __init__(self, voice_manager: VoiceManager, songs_dir: Path) -> None:
-        self._voice_manager = voice_manager
+    def __init__(self, songs_dir: Path) -> None:
         self._songs_dir = songs_dir
         self._songs = Songs()
         self._discover_songs()
@@ -39,8 +39,8 @@ class AudioMediaCog(commands.Cog):
                 f"/{self.play.name} is only available in guild", ephemeral=True
             )
             return
-        bot_voice_client = interaction.guild.voice_client
-        if not bot_voice_client:
+        playback_client = get_playback_client(interaction.guild)
+        if playback_client is None:
             await interaction.response.send_message(
                 "The bot is not in a voice channel", ephemeral=True
             )
@@ -57,12 +57,11 @@ class AudioMediaCog(commands.Cog):
             priority=PlaybackPriority.LOW,
         )
         await interaction.response.defer(ephemeral=True, thinking=True)
-        audio_source: FFmpegPCMAudio | None = None
+        audio_source: AudioFileSource | None = None
         try:
-            audio_source = FFmpegPCMAudio(str(song_path))
-            task = self._voice_manager.plan(
+            audio_source = AudioFileSource(song_path)
+            task = playback_client.plan(
                 audio_source,
-                interaction,
                 spec,
                 finished_callback=lambda task: _logger.info(
                     "playback finished: playback=%s", task.spec.name
@@ -127,11 +126,17 @@ class AudioMediaCog(commands.Cog):
                 f"/{self.volume_song.name} is only available in guild", ephemeral=True
             )
             return
+        playback_client = get_playback_client(interaction.guild)
+        if playback_client is None:
+            await interaction.response.send_message(
+                "The bot is not in a voice channel", ephemeral=True
+            )
+            return
         if volume is None:
-            current = self._voice_manager.get_volume(interaction, _AUDIO_KIND)
+            current = playback_client.get_volume(_AUDIO_KIND)
             await interaction.response.send_message(f"Song volume is {current:.0%}")
             return
-        self._voice_manager.set_volume(interaction, _AUDIO_KIND, volume / 100)
+        playback_client.set_volume(_AUDIO_KIND, volume / 100)
         await interaction.response.send_message(f"Song volume set to {volume}%")
 
     @app_commands.command(name="songs")

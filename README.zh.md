@@ -82,7 +82,7 @@ DeepSeek 的 `api_parameters`：
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `audio_format_type` | `pcm` | 输出格式，`pcm` 或 `opus`；播放仅支持 `pcm` |
+| `audio_format_type` | `pcm` | 输出格式，仅 `pcm`，暂不支持 `opus` |
 | `voice_id` | `stella` | 提供商语音 ID，例如 `stella`、`tide` |
 | `filter_markdown` | `true` | 是否在朗读前过滤 Markdown |
 

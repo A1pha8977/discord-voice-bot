@@ -10,7 +10,6 @@ from cogs.voice_session_cog import VoiceSessionCog
 from services.tts.deepseek_tts_client import DeepseekTTSClient
 from services.tts.fish_audio_tts_client import FishAudioTTSClient
 from services.tts.tts_client import TTSClient
-from services.voice_manager.voice_manager import VoiceManager
 from utils.config.env_loader import load_env
 
 _logger = logging.getLogger(__name__)
@@ -19,7 +18,6 @@ _logger = logging.getLogger(__name__)
 class MyBot(commands.Bot):
     def __init__(self) -> None:
         self._tree_synced = False
-        self._voice_manager = VoiceManager()
         self._tts_clients = self._create_tts_clients()
         super().__init__(
             command_prefix="/",
@@ -46,21 +44,16 @@ class MyBot(commands.Bot):
     async def setup_hook(self) -> None:
         # TODO : add my cogs here
         await self.add_cog(
-            AudioMediaCog(
-                self._voice_manager,
-                Path(__file__).resolve().parent / "config" / "sound_pad",
-            )
+            AudioMediaCog(Path(__file__).resolve().parent / "config" / "sound_pad")
         )
-        await self.add_cog(VoiceSessionCog(self._voice_manager))
+        await self.add_cog(VoiceSessionCog())
 
         await self.add_cog(
             TTSCog(
                 self._tts_clients,
                 Path(__file__).resolve().parent / "config" / "tts_config.json",
-                self._voice_manager,
             )
         )
-        self._voice_manager.start()
         return await super().setup_hook()
 
     async def on_ready(self) -> None:
@@ -87,7 +80,3 @@ class MyBot(commands.Bot):
             )
         except Exception:
             _logger.exception("Global slash command sync failed.")
-
-    async def close(self) -> None:
-        self._voice_manager.close()
-        return await super().close()

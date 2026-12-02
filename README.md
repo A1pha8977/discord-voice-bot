@@ -82,7 +82,7 @@ DeepSeek `api_parameters`:
 
 | Parameter | Default | Description |
 |---|---|---|
-| `audio_format_type` | `pcm` | Output format, `pcm` or `opus`; playback supports `pcm` only |
+| `audio_format_type` | `pcm` | Output format; only `pcm`, the `opus` setting is not supported yet |
 | `voice_id` | `stella` | Provider voice ID, e.g. `stella` or `tide` |
 | `filter_markdown` | `true` | Whether Markdown is stripped before reading |
 

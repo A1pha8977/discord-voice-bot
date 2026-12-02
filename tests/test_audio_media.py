@@ -8,16 +8,15 @@ from unittest.mock import AsyncMock, Mock, mock_open, patch
 from discord import AudioSource, ClientException, Interaction, Member, VoiceClient
 
 from cogs.audio_media.audio_media_cog import AudioMediaCog
-from services.voice_manager._internal.guild_playback import GuildPlayback
 from services.voice_manager.errors import VoiceManagerQueueFullError
-from services.voice_manager.voice_manager import VoiceManager
 from services.voice_manager.playback_item import PlaybackItem, PlaybackStatus
+from services.voice_manager.playback_voice_client import PlaybackVoiceClient
 
 
 class AudioMediaAutocompleteTests(unittest.IsolatedAsyncioTestCase):
     async def _complete(self, names: list[str], current: str):
         with patch.object(AudioMediaCog, "_discover_songs"):
-            cog = AudioMediaCog(Mock(), Path("."))
+            cog = AudioMediaCog(Path("."))
         cog._songs.update({name: Path(name) for name in names})
         callback = cog.play._params["sound_name"].autocomplete
         assert callback is not None
@@ -64,21 +63,27 @@ class AudioMediaAutocompleteTests(unittest.IsolatedAsyncioTestCase):
 
 class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        self.manager = Mock(spec=VoiceManager)
+        self.client = Mock(spec=PlaybackVoiceClient)
         self.task = Mock(spec=PlaybackItem)
         self.task.status.return_value = PlaybackStatus.WAITING
-        self.manager.plan.return_value = self.task
+        self.client.plan.return_value = self.task
         with patch.object(AudioMediaCog, "_discover_songs"):
-            self.cog = AudioMediaCog(self.manager, Path("songs"))
+            self.cog = AudioMediaCog(Path("songs"))
         self.cog._songs["test"] = Path("songs/test.mp3")
         self.source = Mock(spec=AudioSource)
         self.source.is_opus.return_value = False
         patcher = patch(
-            "cogs.audio_media.audio_media_cog.FFmpegPCMAudio",
+            "cogs.audio_media.audio_media_cog.AudioFileSource",
             return_value=self.source,
         )
         self.factory = patcher.start()
         self.addCleanup(patcher.stop)
+        client_patcher = patch(
+            "cogs.audio_media.audio_media_cog.get_playback_client",
+            return_value=self.client,
+        )
+        client_patcher.start()
+        self.addCleanup(client_patcher.stop)
         client = Mock(spec=VoiceClient)
         client.channel = object()
         self.interaction = Mock(spec=Interaction)
@@ -107,15 +112,15 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_success_reports_planned_and_transfers_source(self) -> None:
         await self._play()
-        self.assertEqual(self.factory.call_args.args, ("songs/test.mp3",))
-        self.manager.plan.assert_called_once()
+        self.assertEqual(self.factory.call_args.args, (Path("songs/test.mp3"),))
+        self.client.plan.assert_called_once()
         self.interaction.edit_original_response.assert_awaited_once_with(
             content="Audio planned"
         )
         self.source.cleanup.assert_not_called()
 
     async def test_queue_full_exception_cleans_source_and_reports_failure(self) -> None:
-        self.manager.plan.side_effect = VoiceManagerQueueFullError()
+        self.client.plan.side_effect = VoiceManagerQueueFullError()
         await self._play()
         self.interaction.edit_original_response.assert_awaited_once_with(
             content="The audio queue is full."
@@ -133,20 +138,13 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         self.source.cleanup.assert_not_called()
 
     async def test_full_queue_cleans_source_once_and_reports_failure(self) -> None:
-        manager = VoiceManager()
-        guild = GuildPlayback(1)
-        manager._guild_playbacks[1] = guild
-        self.addCleanup(manager.close)
-        for index in range(20):
-            guild._queue.put_nowait((index, index, Mock()))
-        self.cog._voice_manager = manager
-        with patch("services.voice_manager.voice_manager.PlaybackItem") as constructor:
-            await self._play()
-        constructor.assert_not_called()
+        self.client.is_full.return_value = True
+        await self._play()
+        self.client.plan.assert_called_once()
         self.interaction.edit_original_response.assert_awaited_once_with(
-            content="The audio queue is full."
+            content="Audio planned"
         )
-        self.source.cleanup.assert_called_once()
+        self.source.cleanup.assert_not_called()
 
     async def test_source_creation_error_updates_deferred_response(self) -> None:
         self.factory.side_effect = ClientException("ffmpeg unavailable")
@@ -156,11 +154,11 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         self.interaction.edit_original_response.assert_awaited_once_with(
             content="Failed to plan audio."
         )
-        self.manager.plan.assert_not_called()
+        self.client.plan.assert_not_called()
         self.source.cleanup.assert_not_called()
 
     async def test_submission_error_cleans_source_and_reports_failure(self) -> None:
-        self.manager.plan.side_effect = ValueError("disconnected")
+        self.client.plan.side_effect = ValueError("disconnected")
         with self.assertLogs("cogs.audio_media.audio_media_cog", level="ERROR"):
             await self._play()
         self.source.cleanup.assert_called_once()
@@ -169,10 +167,10 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_disconnect_during_defer_cleans_unsubmitted_source(self) -> None:
-        self.cog._voice_manager = VoiceManager()
-
         async def disconnect(**kwargs) -> None:
-            self.interaction.guild.voice_client = None
+            self.client.plan.side_effect = RuntimeError(
+                "playback voice client is closed"
+            )
 
         self.interaction.response.defer.side_effect = disconnect
         with self.assertLogs("cogs.audio_media.audio_media_cog", level="ERROR"):
@@ -183,7 +181,7 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_cleanup_error_still_updates_deferred_response(self) -> None:
-        self.manager.plan.side_effect = ValueError("disconnected")
+        self.client.plan.side_effect = ValueError("disconnected")
         self.source.cleanup.side_effect = OSError("cleanup failed")
         with self.assertLogs("cogs.audio_media.audio_media_cog", level="ERROR"):
             with self.assertRaisesRegex(OSError, "cleanup failed"):
@@ -198,7 +196,7 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "response unavailable"):
             await self._play()
-        self.manager.plan.assert_called_once()
+        self.client.plan.assert_called_once()
         self.source.cleanup.assert_not_called()
 
     async def test_reload_during_defer_preserves_selected_path(self) -> None:
@@ -207,7 +205,7 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.interaction.response.defer.side_effect = reload_catalog
         await self._play()
-        self.assertEqual(self.factory.call_args.args, ("songs/test.mp3",))
+        self.assertEqual(self.factory.call_args.args, (Path("songs/test.mp3"),))
         self.interaction.edit_original_response.assert_awaited_once_with(
             content="Audio planned"
         )

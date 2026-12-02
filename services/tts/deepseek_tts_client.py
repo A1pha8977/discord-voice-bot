@@ -5,7 +5,12 @@ import aiohttp
 
 from services.tts.tts_client import TTSClient
 from services.tts.tts_config import TTSConfig
-from utils.audio.audio_format import AudioFormat, AudioFormatType
+from utils.audio.audio_format import (
+    AudioCodec,
+    AudioContainer,
+    AudioFormat,
+    PCMSampleFormat,
+)
 from utils.audio.audio_reader import AudioReader
 from utils.audio.audio_stream import AudioStream
 from utils.audio.audio_writer import AudioWriter
@@ -153,9 +158,10 @@ class DeepseekTTSClient(TTSClient):
 class DeepseekTTSConfig(TTSConfig):
     """Configuration for the DeepSeek WebSocket TTS endpoint.
 
-    The endpoint accepts the ``pcm`` and ``opus`` output formats. Every method
-    that returns a ``dict`` builds a new dictionary on each call, so the client
-    may modify it without affecting this configuration.
+    Only the ``pcm`` output format is supported for now; the ``opus`` output
+    format is not supported by this project yet. Every method that returns a
+    ``dict`` builds a new dictionary on each call, so the client may modify it
+    without affecting this configuration.
     """
 
     def __init__(
@@ -170,20 +176,20 @@ class DeepseekTTSConfig(TTSConfig):
 
         Args:
             voice_name: Name of this configuration shown to users.
-            audio_format_type: Output format, ``pcm`` or ``opus``.
+            audio_format_type: Output format. Only ``pcm`` is supported for now.
             voice_id: Provider voice identifier, for example ``stella`` or
                 ``tide``.
             filter_markdown: Whether the provider removes Markdown before
                 reading the text.
 
         Raises:
-            ValueError: ``audio_format_type`` is not ``pcm`` or ``opus``.
+            ValueError: ``audio_format_type`` is not ``pcm``.
         """
-        if audio_format_type is not None and audio_format_type.lower() not in {
-            "opus",
-            "pcm",
-        }:
-            raise ValueError("DeepSeek WebSocket TTS supports only PCM and Opus")
+        if audio_format_type is not None and audio_format_type.lower() != "pcm":
+            raise ValueError(
+                "DeepSeek WebSocket TTS supports only pcm for now, "
+                f"opus is not supported here: {audio_format_type}"
+            )
         self._voice_name = voice_name
         self._audio_format_type = audio_format_type.lower()
         self._voice_id = voice_id
@@ -196,20 +202,16 @@ class DeepseekTTSConfig(TTSConfig):
     def audio_format(self) -> AudioFormat:
         """Return the layout of the audio produced by this configuration.
 
-        PCM describes 24 kHz, 16-bit mono audio. Opus is packet based, so its
-        rate, channel and sample-width fields stay unset.
+        The output is 24 kHz, 16-bit signed little-endian mono PCM without a
+        container.
         """
-        audio_format_args = {
-            "type": AudioFormatType(self._audio_format_type),
-            "sample_rate": None,
-            "channels": None,
-            "sample_width": None,
-        }
-        if self._audio_format_type == "pcm":
-            audio_format_args["sample_rate"] = 24000
-            audio_format_args["channels"] = 1
-            audio_format_args["sample_width"] = 2
-        return AudioFormat(**audio_format_args)
+        return AudioFormat(
+            codec=AudioCodec.PCM,
+            container=AudioContainer.NONE,
+            sample_rate=24000,
+            channels=1,
+            sample_format=PCMSampleFormat.S16LE,
+        )
 
     def voice_name(self) -> str:
         """Return the voice name presented to users."""

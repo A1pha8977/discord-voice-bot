@@ -4,7 +4,10 @@ import discord
 from discord import Member, VoiceClient, app_commands
 from discord.ext import commands
 
-from services.voice_manager.voice_manager import VoiceManager
+from services.voice_manager.playback_voice_client import (
+    PlaybackVoiceClient,
+    get_playback_client,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -14,9 +17,6 @@ class VoiceSessionCog(commands.Cog):
 
     async def cog_load(self) -> None:
         return await super().cog_load()
-
-    def __init__(self, voice_manager: VoiceManager) -> None:
-        self._voice_manager = voice_manager
 
     @app_commands.command(name="connect")
     @app_commands.guild_only()
@@ -43,7 +43,7 @@ class VoiceSessionCog(commands.Cog):
         bot_voice_client = interaction.guild.voice_client
         await interaction.response.defer(ephemeral=True)
         if not isinstance(bot_voice_client, VoiceClient):
-            await voice_channel.connect()
+            await voice_channel.connect(cls=PlaybackVoiceClient)
             action = "joined"
         else:
             await bot_voice_client.move_to(voice_channel)
@@ -98,16 +98,22 @@ class VoiceSessionCog(commands.Cog):
                 f"/{self.pause.name} is only available in guild", ephemeral=True
             )
             return
-        if self._voice_manager.is_paused(interaction):
+        playback_client = get_playback_client(interaction.guild)
+        if playback_client is None:
+            await interaction.response.send_message(
+                "The bot is not in a voice channel", ephemeral=True
+            )
+            return
+        if playback_client.is_paused():
             await interaction.response.send_message("Already paused", ephemeral=True)
             return
-        if not self._voice_manager.is_playing(interaction):
+        if not playback_client.is_playing():
             await interaction.response.send_message(
                 "Nothing is playing", ephemeral=True
             )
             return
-        paused = self._voice_manager.pause(interaction)
-        if not paused:
+        playback_client.pause()
+        if not playback_client.is_paused():
             await interaction.response.send_message(
                 "Pause failed, please try again", ephemeral=True
             )
@@ -134,11 +140,17 @@ class VoiceSessionCog(commands.Cog):
                 f"/{self.resume.name} is only available in guild", ephemeral=True
             )
             return
-        if not self._voice_manager.is_paused(interaction):
+        playback_client = get_playback_client(interaction.guild)
+        if playback_client is None:
+            await interaction.response.send_message(
+                "The bot is not in a voice channel", ephemeral=True
+            )
+            return
+        if not playback_client.is_paused():
             await interaction.response.send_message("Nothing is paused", ephemeral=True)
             return
-        resumed = self._voice_manager.resume(interaction)
-        if not resumed:
+        playback_client.resume()
+        if not playback_client.is_playing():
             await interaction.response.send_message(
                 "Resume failed, please try again", ephemeral=True
             )
@@ -165,15 +177,18 @@ class VoiceSessionCog(commands.Cog):
                 f"/{self.next.name} is only available in guild", ephemeral=True
             )
             return
-        if not self._voice_manager.is_playing(
-            interaction
-        ) and not self._voice_manager.is_paused(interaction):
+        playback_client = get_playback_client(interaction.guild)
+        if playback_client is None:
+            await interaction.response.send_message(
+                "The bot is not in a voice channel", ephemeral=True
+            )
+            return
+        if not playback_client.is_playing() and not playback_client.is_paused():
             await interaction.response.send_message(
                 "Nothing is playing", ephemeral=True
             )
             return
-        skipped = self._voice_manager.cancel(interaction)
-        if not skipped:
+        if not playback_client.cancel_current():
             await interaction.response.send_message(
                 "Skip failed, please try again", ephemeral=True
             )
@@ -186,31 +201,3 @@ class VoiceSessionCog(commands.Cog):
             ),
         )
         await interaction.response.send_message("Skipped to the next audio")
-
-    # @app_commands.command(name="volume")
-    # @app_commands.guild_only()
-    # async def volume(
-    #     self,
-    #     interaction: discord.Interaction,
-    #     volume: app_commands.Range[int, 0, 200] | None = None,
-    # ) -> None:
-    #     """Show or set the playback volume in percent."""
-    #     if (
-    #         not interaction.channel
-    #         or not isinstance(interaction.user, Member)
-    #         or not interaction.guild
-    #     ):
-    #         await interaction.response.send_message(
-    #             f"/{self.volume.name} is only available in guild", ephemeral=True
-    #         )
-    #         return
-    #     if volume is None:
-    #         current = self._voice_manager.get_volume(interaction)
-    #         await interaction.response.send_message(f"Current volume is {current:.0%}")
-    #         return
-    #     if not self._voice_manager.set_volume(interaction, volume / 100):
-    #         await interaction.response.send_message(
-    #             "Nothing is playing", ephemeral=True
-    #         )
-    #         return
-    #     await interaction.response.send_message(f"Volume set to {volume}%")
