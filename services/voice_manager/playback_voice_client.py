@@ -51,8 +51,8 @@ class PlaybackVoiceClient(VoiceClient):
     def __init__(self, client: Client, channel: abc.Connectable) -> None:
         """Create an idle voice client for one guild.
 
-        The playback worker is not started here: ``start`` or the first
-        ``plan`` call is the point where it becomes a task.
+        The playback worker is not started here: ``start`` is called once the
+        connection is up, and every queued item waits until it runs.
 
         Args:
             client: Bot client that owns the connection.

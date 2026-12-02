@@ -43,7 +43,7 @@ class VoiceSessionCog(commands.Cog):
         bot_voice_client = interaction.guild.voice_client
         await interaction.response.defer(ephemeral=True)
         if not isinstance(bot_voice_client, VoiceClient):
-            await voice_channel.connect(cls=PlaybackVoiceClient)
+            (await voice_channel.connect(cls=PlaybackVoiceClient)).start()
             action = "joined"
         else:
             await bot_voice_client.move_to(voice_channel)
