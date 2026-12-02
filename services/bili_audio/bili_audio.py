@@ -18,6 +18,9 @@ _logger = logging.getLogger(__name__)
 
 _FORMAT = "bestaudio/best"
 
+_CHUNK_SIZE = 1024 * 1024
+"""Bytes requested per HTTP range request; 1 MiB avoids CDN throttling."""
+
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -118,6 +121,7 @@ class BiliAudio:
             ),
             "noplaylist": True,
             "progress_hooks": [record],
+            "http_chunk_size": _CHUNK_SIZE,
         }
         if self._cookie_file is not None:
             options["cookiefile"] = str(self._cookie_file)

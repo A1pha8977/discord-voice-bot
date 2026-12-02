@@ -121,6 +121,14 @@ class BiliAudioTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("cookiefile", _FakeYoutubeDL.options)
 
+    async def test_downloads_in_one_mebibyte_chunks(self) -> None:
+        self._patch_youtube_dl(cast(Any, _FakeYoutubeDL))
+
+        downloader = self._create()
+        await downloader.fetch("https://www.bilibili.com/video/BV1xx")
+
+        self.assertEqual(_FakeYoutubeDL.options["http_chunk_size"], 1024 * 1024)
+
     async def test_fetch_returns_a_pending_future(self) -> None:
         self._patch_youtube_dl(cast(Any, _FakeYoutubeDL))
 
