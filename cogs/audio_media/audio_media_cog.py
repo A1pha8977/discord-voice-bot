@@ -28,7 +28,7 @@ _logger = logging.getLogger(__name__)
 
 _AUDIO_KIND = "audio"
 
-_BILIBILI_HOSTS = ("bilibili.com", "bilibili.tv", "b23.tv")
+_BILIBILI_HOSTS = ("bilibili.com", "bilibili.tv", "b23.tv", "bili2233.cn")
 
 
 def _is_bilibili_url(text: str) -> bool:

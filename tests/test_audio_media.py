@@ -27,6 +27,7 @@ class BilibiliUrlTests(unittest.TestCase):
             "https://bilibili.com/video/BV1xx",
             "https://m.bilibili.com/video/BV1xx",
             "http://b23.tv/abcdef",
+            "https://bili2233.cn/abcdef",
             "https://www.bilibili.tv/en/video/1",
         ):
             with self.subTest(url=url):
