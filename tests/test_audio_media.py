@@ -354,7 +354,7 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         await callback(self.cog, self.interaction)
 
-    async def test_playing_lists_the_playbacks_with_their_marks(self) -> None:
+    async def test_playing_lists_the_audio_playbacks_with_their_marks(self) -> None:
         playing = Mock(spec=PlaybackHandle)
         playing.spec = PlaybackSpec(
             kind="audio", name="alpha: one", priority=PlaybackPriority.LOW
@@ -362,13 +362,14 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         playing.status.return_value = PlaybackStatus.PLAYING
         waiting = Mock(spec=PlaybackHandle)
         waiting.spec = PlaybackSpec(
-            kind="tts", name="beta: two", priority=PlaybackPriority.HIGH
+            kind="audio", name="beta: two", priority=PlaybackPriority.LOW
         )
         waiting.status.return_value = PlaybackStatus.WAITING
         self.client.playbacks.return_value = [playing, waiting]
 
         await self._playing()
 
+        self.client.playbacks.assert_called_once_with("audio")
         self.interaction.response.send_message.assert_awaited_once_with(
             f"{_CODE_FENCE}\n{_PLAYING_MARK} 1. alpha: one\n   2. beta: two\n{_CODE_FENCE}"
         )

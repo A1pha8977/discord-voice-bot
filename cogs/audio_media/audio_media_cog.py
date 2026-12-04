@@ -374,7 +374,7 @@ class AudioMediaCog(commands.Cog):
                 "The bot is not in a voice channel", ephemeral=True
             )
             return
-        lines = _queue_lines(playback_client.playbacks())
+        lines = _queue_lines(playback_client.playbacks(_AUDIO_KIND))
         if not lines:
             await interaction.response.send_message(_EMPTY_QUEUE, ephemeral=True)
             return
