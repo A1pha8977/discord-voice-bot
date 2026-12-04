@@ -379,9 +379,7 @@ class AudioMediaCog(commands.Cog):
             await interaction.response.send_message(_EMPTY_QUEUE, ephemeral=True)
             return
         body = "\n".join(lines)
-        await interaction.response.send_message(
-            f"{_CODE_FENCE}\n{body}\n{_CODE_FENCE}", ephemeral=True
-        )
+        await interaction.response.send_message(f"{_CODE_FENCE}\n{body}\n{_CODE_FENCE}")
 
     @app_commands.command(name="songs")
     @app_commands.guild_only()

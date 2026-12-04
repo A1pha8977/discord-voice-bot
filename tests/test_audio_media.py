@@ -370,8 +370,7 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         await self._playing()
 
         self.interaction.response.send_message.assert_awaited_once_with(
-            f"{_CODE_FENCE}\n{_PLAYING_MARK} 1. alpha: one\n   2. beta: two\n{_CODE_FENCE}",
-            ephemeral=True,
+            f"{_CODE_FENCE}\n{_PLAYING_MARK} 1. alpha: one\n   2. beta: two\n{_CODE_FENCE}"
         )
 
     async def test_playing_reports_an_idle_client(self) -> None:
