@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum, auto
 from typing import Protocol
 
@@ -43,20 +43,34 @@ class PlaybackSpec:
             example the requester together with the audio or voice name.
             Unrelated to ``kind``.
         priority: Ordering of the item in the guild queue.
+        metadata: Free-form text set by the submitter, for example the title and
+            the uploader of a downloaded video. The queue forwards it without
+            reading it, and only the cog that filled it knows what the keys
+            mean. The mapping is shared, so a submitter must not change it after
+            the item was queued.
 
     Raises:
-        ValueError: ``kind`` or ``name`` is empty or contains only whitespace.
+        ValueError: ``kind``, ``name`` or a metadata key is empty or contains
+            only whitespace, or a metadata value is not a string.
     """
 
     kind: str
     name: str
     priority: PlaybackPriority
+    metadata: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.kind.strip():
             raise ValueError(f"kind must not be empty, got {self.kind!r}")
         if not self.name.strip():
             raise ValueError(f"name must not be empty, got {self.name!r}")
+        for key, value in self.metadata.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"metadata key must not be empty, got {key!r}")
+            if not isinstance(value, str):
+                raise ValueError(  # noqa: TRY004
+                    f"metadata value must be a string, got {value!r} for {key!r}"
+                )
 
 
 class PlaybackStatus(Enum):

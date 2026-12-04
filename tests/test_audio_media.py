@@ -8,16 +8,110 @@ from unittest.mock import AsyncMock, Mock, mock_open, patch
 
 from discord import AudioSource, ClientException, Interaction, Member, VoiceClient
 
-from cogs.audio_media.audio_media_cog import AudioMediaCog, _is_bilibili_url
-from services.bili_audio.bili_audio import BiliAudio, BiliAudioError
+from cogs.audio_media.audio_media_cog import (
+    _CODE_FENCE,
+    _EMPTY_QUEUE,
+    _PAUSED_MARK,
+    _PLAYING_MARK,
+    AudioMediaCog,
+    _is_bilibili_url,
+    _queue_lines,
+    _volume_multiplier,
+    _volume_percent,
+)
+from services.bili_audio.bili_audio import BiliAudio, BiliAudioError, BiliAudioTrack
 from services.discord_audio_source.audio_file_source import AudioFileSource
 from services.voice_manager.errors import VoiceManagerQueueFullError
-from services.voice_manager.playback_item import PlaybackItem, PlaybackStatus
+from services.voice_manager.playback_item import (
+    PlaybackHandle,
+    PlaybackItem,
+    PlaybackPriority,
+    PlaybackSpec,
+    PlaybackStatus,
+)
 from services.voice_manager.playback_voice_client import PlaybackVoiceClient
 
 
 def _bili_audio() -> Mock:
     return Mock(spec=BiliAudio)
+
+
+class VolumeCurveTests(unittest.TestCase):
+    def test_squares_the_volume_below_full_scale(self) -> None:
+        for percent, multiplier in (
+            (0, 0.0),
+            (25, 0.0625),
+            (50, 0.25),
+            (75, 0.5625),
+            (100, 1.0),
+        ):
+            with self.subTest(percent=percent):
+                self.assertAlmostEqual(_volume_multiplier(percent), multiplier)
+
+    def test_keeps_the_boost_linear_above_full_scale(self) -> None:
+        for percent, multiplier in ((100, 1.0), (125, 1.25), (150, 1.5), (200, 2.0)):
+            with self.subTest(percent=percent):
+                self.assertAlmostEqual(_volume_multiplier(percent), multiplier)
+
+    def test_reports_the_percentage_that_produced_the_multiplier(self) -> None:
+        for percent in (0, 10, 25, 50, 75, 99, 100, 125, 150, 200):
+            with self.subTest(percent=percent):
+                multiplier = _volume_multiplier(percent)
+                self.assertEqual(_volume_percent(multiplier), percent)
+
+    def test_stays_within_the_limit_of_the_playback_client(self) -> None:
+        self.assertGreaterEqual(_volume_multiplier(0), 0.0)
+        self.assertLessEqual(_volume_multiplier(200), 2.0)
+
+
+class QueueLineTests(unittest.TestCase):
+    def _handle(self, name: str, status: PlaybackStatus) -> PlaybackHandle:
+        handle = Mock(spec=PlaybackHandle)
+        handle.spec = PlaybackSpec(
+            kind="audio", name=name, priority=PlaybackPriority.LOW
+        )
+        handle.status.return_value = status
+        return cast(PlaybackHandle, handle)
+
+    def test_marks_the_playing_item(self) -> None:
+        lines = _queue_lines(
+            [
+                self._handle("alpha: one", PlaybackStatus.PLAYING),
+                self._handle("beta: two", PlaybackStatus.WAITING),
+            ]
+        )
+
+        self.assertEqual(lines, [f"{_PLAYING_MARK} 1. alpha: one", "   2. beta: two"])
+
+    def test_marks_the_paused_item(self) -> None:
+        lines = _queue_lines([self._handle("alpha: one", PlaybackStatus.PAUSED)])
+
+        self.assertEqual(lines, [f"{_PAUSED_MARK} 1. alpha: one"])
+
+    def test_keeps_a_waiting_item_at_its_own_position(self) -> None:
+        lines = _queue_lines(
+            [
+                self._handle("alpha: one", PlaybackStatus.WAITING),
+                self._handle("beta: two", PlaybackStatus.INTERRUPTED),
+            ]
+        )
+
+        self.assertEqual(lines, ["   1. alpha: one", "   2. beta: two"])
+
+    def test_reports_no_line_without_a_playback(self) -> None:
+        self.assertEqual(_queue_lines([]), [])
+
+    def test_truncates_the_lines_that_do_not_fit_a_message(self) -> None:
+        name = "alpha: " + "x" * 100
+        playbacks: list[PlaybackHandle] = [
+            self._handle(name, PlaybackStatus.WAITING) for _ in range(30)
+        ]
+
+        lines = _queue_lines(playbacks)
+
+        self.assertLessEqual(len("\n".join(lines)), 2000)
+        self.assertEqual(lines[-1], "\u2026")
+        self.assertLess(len(lines), len(playbacks))
 
 
 class BilibiliUrlTests(unittest.TestCase):
@@ -97,11 +191,18 @@ class AudioMediaAutocompleteTests(unittest.IsolatedAsyncioTestCase):
 class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.client = Mock(spec=PlaybackVoiceClient)
+        self.client.playbacks.return_value = []
         self.task = Mock(spec=PlaybackItem)
         self.task.status.return_value = PlaybackStatus.WAITING
         self.client.plan.return_value = self.task
         self.downloader = _bili_audio()
         self.bili_source = Mock(spec=AudioFileSource)
+        self.track = Mock(spec=BiliAudioTrack)
+        self.track.source = self.bili_source
+        self.track.title = "a bilibili video"
+        self.track.uploader = "alpha"
+        self.track.video_id = "BV1xx"
+        self.track.duration = 213.5
         with patch.object(AudioMediaCog, "_discover_songs"):
             self.cog = AudioMediaCog(Path("songs"), self.downloader)
         self.cog._songs["test"] = Path("songs/test.mp3")
@@ -152,8 +253,35 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         if isinstance(result, BaseException):
             future.set_exception(result)
         else:
-            future.set_result(self.bili_source if result is None else result)
+            future.set_result(self.track if result is None else result)
         self.downloader.fetch.return_value = future
+
+    async def _volume_song(self, volume: int | None = None) -> None:
+        callback = cast(
+            Callable[[AudioMediaCog, Interaction, int | None], Awaitable[None]],
+            self.cog.volume_song.callback,
+        )
+        await callback(self.cog, self.interaction, volume)
+
+    async def test_volume_song_reports_the_percentage_of_the_stored_volume(
+        self,
+    ) -> None:
+        self.client.get_volume.return_value = 0.25
+
+        await self._volume_song()
+
+        self.client.get_volume.assert_called_once_with("audio")
+        self.interaction.response.send_message.assert_awaited_once_with(
+            "Song volume is 50%"
+        )
+
+    async def test_volume_song_stores_the_multiplier_of_the_percentage(self) -> None:
+        await self._volume_song(50)
+
+        self.client.set_volume.assert_called_once_with("audio", 0.25)
+        self.interaction.response.send_message.assert_awaited_once_with(
+            "Song volume set to 50%"
+        )
 
     async def test_bilibili_url_is_downloaded_and_planned(self) -> None:
         self._download_returns()
@@ -169,9 +297,16 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(source, self.bili_source)
         self.assertEqual(spec.kind, "audio")
         self.assertEqual(
-            spec.name,
-            f"{self.interaction.user.display_name}: "
-            "https://www.bilibili.com/video/BV1xx",
+            spec.name, f"{self.interaction.user.display_name}: a bilibili video"
+        )
+        self.assertEqual(
+            dict(spec.metadata),
+            {
+                "title": "a bilibili video",
+                "video_id": "BV1xx",
+                "uploader": "alpha",
+                "duration": "214",
+            },
         )
         self.interaction.edit_original_response.assert_awaited_once_with(
             content="Audio planned"
@@ -212,32 +347,49 @@ class AudioMediaCommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.bili_source.cleanup.assert_called_once()
 
-    async def test_bilibili_url_is_rejected_without_the_downloader(self) -> None:
-        self.cog._bili_audio = None
+    async def _playing(self) -> None:
+        callback = cast(
+            Callable[[AudioMediaCog, Interaction], Awaitable[None]],
+            self.cog.playing.callback,
+        )
+        await callback(self.cog, self.interaction)
 
-        await self._play_url()
+    async def test_playing_lists_the_playbacks_with_their_marks(self) -> None:
+        playing = Mock(spec=PlaybackHandle)
+        playing.spec = PlaybackSpec(
+            kind="audio", name="alpha: one", priority=PlaybackPriority.LOW
+        )
+        playing.status.return_value = PlaybackStatus.PLAYING
+        waiting = Mock(spec=PlaybackHandle)
+        waiting.spec = PlaybackSpec(
+            kind="tts", name="beta: two", priority=PlaybackPriority.HIGH
+        )
+        waiting.status.return_value = PlaybackStatus.WAITING
+        self.client.playbacks.return_value = [playing, waiting]
+
+        await self._playing()
 
         self.interaction.response.send_message.assert_awaited_once_with(
-            "Bilibili playback is not available", ephemeral=True
-        )
-        self.downloader.fetch.assert_not_called()
-
-    async def test_local_sound_still_plays_without_the_downloader(self) -> None:
-        self.cog._bili_audio = None
-
-        await self._play()
-
-        self.client.plan.assert_called_once()
-        self.interaction.edit_original_response.assert_awaited_once_with(
-            content="Audio planned"
+            f"{_CODE_FENCE}\n{_PLAYING_MARK} 1. alpha: one\n   2. beta: two\n{_CODE_FENCE}",
+            ephemeral=True,
         )
 
-    async def test_unload_without_the_downloader(self) -> None:
-        self.cog._bili_audio = None
+    async def test_playing_reports_an_idle_client(self) -> None:
+        await self._playing()
 
-        await self.cog.cog_unload()
+        self.interaction.response.send_message.assert_awaited_once_with(
+            _EMPTY_QUEUE, ephemeral=True
+        )
 
-        self.downloader.cleanup.assert_not_called()
+    async def test_playing_requires_a_voice_channel(self) -> None:
+        with patch(
+            "cogs.audio_media.audio_media_cog.get_playback_client", return_value=None
+        ):
+            await self._playing()
+
+        self.interaction.response.send_message.assert_awaited_once_with(
+            "The bot is not in a voice channel", ephemeral=True
+        )
 
     async def test_unload_cleans_the_download_directory(self) -> None:
         await self.cog.cog_unload()

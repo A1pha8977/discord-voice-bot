@@ -12,10 +12,20 @@ from yt_dlp.utils import DownloadError
 
 from services.bili_audio.bili_audio import BiliAudio, BiliAudioError
 
+_VIDEO_INFO: dict[str, Any] = {
+    "id": "BV1xx",
+    "title": "a bilibili video",
+    "uploader": "alpha",
+    "uploader_id": "12345",
+    "duration": 33.5,
+    "webpage_url": "https://www.bilibili.com/video/BV1xx",
+}
+
 
 class _FakeYoutubeDL:
     downloaded: Path | None = None
     options: dict[str, Any] = {}
+    info: dict[str, Any] = _VIDEO_INFO
 
     def __init__(self, options: dict[str, Any]) -> None:
         self._options = options
@@ -34,7 +44,7 @@ class _FakeYoutubeDL:
         path.write_bytes(b"tone")
         type(self).downloaded = path
         for hook in self._options["progress_hooks"]:
-            hook({"status": "finished", "filename": str(path)})
+            hook({"status": "finished", "filename": str(path), "info_dict": self.info})
         return 0
 
 
@@ -73,7 +83,54 @@ class _NoMediaYoutubeDL(_FakeYoutubeDL):
 class _MissingFileYoutubeDL(_FakeYoutubeDL):
     def download(self, url: str) -> int:
         for hook in self._options["progress_hooks"]:
-            hook({"status": "finished", "filename": "/nonexistent/BV1xx.m4a"})
+            hook(
+                {
+                    "status": "finished",
+                    "filename": "/nonexistent/BV1xx.m4a",
+                    "info_dict": self.info,
+                }
+            )
+        return 0
+
+
+class _NoMetadataYoutubeDL(_FakeYoutubeDL):
+    def download(self, url: str) -> int:
+        directory = Path(str(self._options["outtmpl"])).parent
+        path = directory / "BV1xx.m4a"
+        path.write_bytes(b"tone")
+        for hook in self._options["progress_hooks"]:
+            hook({"status": "finished", "filename": str(path)})
+        return 0
+
+
+class _MissingTitleYoutubeDL(_FakeYoutubeDL):
+    info = {key: value for key, value in _VIDEO_INFO.items() if key != "title"}
+
+
+class _BareMetadataYoutubeDL(_FakeYoutubeDL):
+    info = {
+        "id": "BV1xx",
+        "title": "bare video",
+        "webpage_url": "https://www.bilibili.com/video/BV1xx",
+    }
+
+
+class _RepeatedFinishYoutubeDL(_FakeYoutubeDL):
+    info = {**_VIDEO_INFO, "title": "second title"}
+
+    def download(self, url: str) -> int:
+        directory = Path(str(self._options["outtmpl"])).parent
+        path = directory / "BV1xx.m4a"
+        path.write_bytes(b"tone")
+        for hook in self._options["progress_hooks"]:
+            hook(
+                {
+                    "status": "finished",
+                    "filename": str(path),
+                    "info_dict": {**_VIDEO_INFO, "title": "first title"},
+                }
+            )
+            hook({"status": "finished", "filename": str(path), "info_dict": self.info})
         return 0
 
 
@@ -135,47 +192,69 @@ class BiliAudioTests(unittest.IsolatedAsyncioTestCase):
         future = self._create().fetch("https://www.bilibili.com/video/BV1xx")
 
         self.assertIsInstance(future, asyncio.Future)
-        source = await future
-        self.assertTrue(source._path.is_file())
-        source.cleanup()
+        track = await future
+        self.assertTrue(track.source._path.is_file())
+        track.source.cleanup()
 
-    async def test_returns_a_source_over_the_downloaded_file(self) -> None:
+    async def test_returns_the_track_of_the_downloaded_file(self) -> None:
         self._patch_youtube_dl(cast(Any, _FakeYoutubeDL))
 
-        source = await self._create().fetch("https://www.bilibili.com/video/BV1xx")
+        track = await self._create().fetch("https://www.bilibili.com/video/BV1xx")
 
-        self.assertTrue(source._path.is_file())
-        self.assertTrue(source._path.parent.is_dir())
+        self.assertTrue(track.source._path.is_file())
+        self.assertTrue(track.source._path.parent.is_dir())
+        self.assertEqual(track.title, "a bilibili video")
+        self.assertEqual(track.uploader, "alpha")
+        self.assertEqual(track.uploader_id, "12345")
+        self.assertEqual(track.video_id, "BV1xx")
+        self.assertEqual(track.duration, 33.5)
+        self.assertEqual(track.webpage_url, "https://www.bilibili.com/video/BV1xx")
+
+    async def test_keeps_the_last_video_information(self) -> None:
+        self._patch_youtube_dl(cast(Any, _RepeatedFinishYoutubeDL))
+
+        track = await self._create().fetch("https://www.bilibili.com/video/BV1xx")
+
+        self.assertEqual(track.title, "second title")
+
+    async def test_reports_absent_optional_information_as_none(self) -> None:
+        self._patch_youtube_dl(cast(Any, _BareMetadataYoutubeDL))
+
+        track = await self._create().fetch("https://www.bilibili.com/video/BV1xx")
+
+        self.assertIsNone(track.uploader)
+        self.assertIsNone(track.uploader_id)
+        self.assertIsNone(track.duration)
 
     async def test_cleanup_removes_the_file_but_keeps_the_directory(self) -> None:
         self._patch_youtube_dl(cast(Any, _FakeYoutubeDL))
         downloader = self._create()
-        source = await downloader.fetch("https://www.bilibili.com/video/BV1xx")
-        directory = source._path.parent
+        track = await downloader.fetch("https://www.bilibili.com/video/BV1xx")
+        directory = track.source._path.parent
 
-        source.cleanup()
+        track.source.cleanup()
 
-        self.assertFalse(source._path.exists())
+        self.assertFalse(track.source._path.exists())
         self.assertTrue(directory.is_dir())
 
-    async def test_cleanup_of_one_source_keeps_the_file_of_another(self) -> None:
+    async def test_cleanup_of_one_track_keeps_the_file_of_another(self) -> None:
         self._patch_youtube_dl(cast(Any, _FakeYoutubeDL))
         downloader = self._create()
         first = await downloader.fetch("https://www.bilibili.com/video/BV1xx")
         second = await downloader.fetch("https://www.bilibili.com/video/BV1yy")
-        self.assertNotEqual(first._path, second._path)
+        self.assertNotEqual(first.source._path, second.source._path)
 
-        first.cleanup()
+        first.source.cleanup()
 
-        self.assertFalse(first._path.exists())
-        self.assertTrue(second._path.is_file())
-        second.cleanup()
+        self.assertFalse(first.source._path.exists())
+        self.assertTrue(second.source._path.is_file())
+        second.source.cleanup()
 
     async def test_removes_the_directory_on_cleanup(self) -> None:
         self._patch_youtube_dl(cast(Any, _FakeYoutubeDL))
         downloader = BiliAudio()
-        source = await downloader.fetch("https://www.bilibili.com/video/BV1xx")
-        directory = source._path.parent
+        track = await downloader.fetch("https://www.bilibili.com/video/BV1xx")
+        directory = track.source._path.parent
 
         downloader.cleanup()
 
@@ -192,6 +271,26 @@ class BiliAudioTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(BiliAudioError):
             await self._create().fetch("https://www.bilibili.com/video/BV1xx")
+
+    async def test_rejects_a_download_without_video_information(self) -> None:
+        self._patch_youtube_dl(cast(Any, _NoMetadataYoutubeDL))
+        downloader = self._create()
+
+        with self.assertRaisesRegex(BiliAudioError, "no video information"):
+            await downloader.fetch("https://www.bilibili.com/video/BV1xx")
+
+        self.assertEqual(list(downloader._directory.iterdir()), [])
+
+    async def test_rejects_video_information_without_a_title(self) -> None:
+        _MissingTitleYoutubeDL.downloaded = None
+        self._patch_youtube_dl(cast(Any, _MissingTitleYoutubeDL))
+
+        with self.assertRaisesRegex(BiliAudioError, "no title"):
+            await self._create().fetch("https://www.bilibili.com/video/BV1xx")
+
+        path = _MissingTitleYoutubeDL.downloaded
+        assert path is not None
+        self.assertFalse(path.exists())
 
     async def test_propagates_download_failure(self) -> None:
         self._patch_youtube_dl(cast(Any, _FailingYoutubeDL))

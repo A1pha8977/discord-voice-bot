@@ -1,6 +1,5 @@
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import discord
 from discord.ext import commands
@@ -8,13 +7,11 @@ from discord.ext import commands
 from cogs.audio_media.audio_media_cog import AudioMediaCog
 from cogs.tts.tts_cog import TTSCog
 from cogs.voice_session_cog import VoiceSessionCog
+from services.bili_audio.bili_audio import BiliAudio
 from services.tts.deepseek_tts_client import DeepseekTTSClient
 from services.tts.fish_audio_tts_client import FishAudioTTSClient
 from services.tts.tts_client import TTSClient
 from utils.config.env_loader import load_env
-
-if TYPE_CHECKING:
-    from services.bili_audio.bili_audio import BiliAudio
 
 _logger = logging.getLogger(__name__)
 
@@ -45,27 +42,18 @@ class MyBot(commands.Bot):
             raise ValueError("no tts provider api key")
         return tts_clients
 
-    def _create_bili_audio(self) -> "BiliAudio | None":
-        """Create the Bilibili downloader, or None when it is unavailable.
-
-        A bot without the downloader still plays local sounds and refuses the
-        Bilibili links, so a missing ``yt-dlp`` or a bad cookie file only logs a
-        warning instead of stopping the bot.
+    def _create_bili_audio(self) -> BiliAudio:
+        """Create the downloader that holds the downloads of the whole run.
 
         Returns:
             A downloader that reads cookies from ``BILI_COOKIE_FILE`` when that
             variable points to a file, and downloads anonymously otherwise.
-            None when the downloader cannot be created.
+
+        Raises:
+            ValueError: ``BILI_COOKIE_FILE`` names no existing file.
         """
         cookie_file = load_env("BILI_COOKIE_FILE")
-        try:
-            # Imported here so the bot starts without yt-dlp installed.
-            from services.bili_audio.bili_audio import BiliAudio
-
-            return BiliAudio(Path(cookie_file) if cookie_file is not None else None)
-        except (ImportError, OSError, ValueError):
-            _logger.warning("Bilibili playback is unavailable", exc_info=True)
-            return None
+        return BiliAudio(Path(cookie_file) if cookie_file is not None else None)
 
     async def setup_hook(self) -> None:
         await self.add_cog(

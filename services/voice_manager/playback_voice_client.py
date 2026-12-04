@@ -22,6 +22,88 @@ from services.voice_manager.playback_item import (
 _logger = logging.getLogger(__name__)
 
 
+class _PlaybackQueue(asyncio.PriorityQueue[tuple[int, int, PlaybackItem]]):
+    """Priority queue of playback items that also tracks what it holds.
+
+    ``asyncio.PriorityQueue`` only reveals its entries through ``get``, so this
+    subclass keeps them in a second set and reports them without draining the
+    queue. An entry is tracked from the moment it is put in until it is taken
+    out.
+
+    Every entry is ``(priority, sequence, item)``. The sequence is unique per
+    client, so two entries never compare their items, and a duplicate entry is
+    never queued.
+    """
+
+    def __init__(self, maxsize: int = 0) -> None:
+        """Create an empty queue.
+
+        Args:
+            maxsize: Maximum number of entries, or 0 for no limit.
+        """
+        self._waiting: set[tuple[int, int, PlaybackItem]] = set()
+        super().__init__(maxsize)
+
+    def put_nowait(self, item: tuple[int, int, PlaybackItem]) -> None:
+        """Add ``item`` without waiting and start tracking it.
+
+        Args:
+            item: Priority, sequence and playback item to queue.
+
+        Raises:
+            asyncio.QueueFull: The queue already holds ``maxsize`` items.
+        """
+        super().put_nowait(item)
+        self._waiting.add(item)
+
+    async def put(self, item: tuple[int, int, PlaybackItem]) -> None:
+        """Add ``item`` once there is room and start tracking it.
+
+        Args:
+            item: Priority, sequence and playback item to queue.
+        """
+        await super().put(item)
+        self._waiting.add(item)
+
+    def get_nowait(self) -> tuple[int, int, PlaybackItem]:
+        """Take the first entry without waiting and stop tracking it.
+
+        Returns:
+            The entry with the lowest priority value and, among equal values,
+            the lowest sequence.
+
+        Raises:
+            asyncio.QueueEmpty: The queue holds no entry.
+        """
+        entry = super().get_nowait()
+        # ``asyncio.Queue.get`` takes the entry through ``get_nowait``, so the
+        # tracking runs twice for one entry and tolerates the second removal.
+        self._waiting.discard(entry)
+        return entry
+
+    async def get(self) -> tuple[int, int, PlaybackItem]:
+        """Take the first entry once one is available and stop tracking it.
+
+        Returns:
+            The entry with the lowest priority value and, among equal values,
+            the lowest sequence.
+        """
+        entry = await super().get()
+        self._waiting.discard(entry)
+        return entry
+
+    def waiting_items(self) -> list[PlaybackItem]:
+        """Return the items still queued, in the order they leave the queue.
+
+        The result leaves out the item being played, and the one the worker took
+        while it waits for its source, because neither is queued any more.
+
+        Returns:
+            The queued items, sorted by priority value and then by sequence.
+        """
+        return [entry[2] for entry in sorted(self._waiting)]
+
+
 class PlaybackVoiceClient(VoiceClient):
     """A voice client that plays its own queue of items in order.
 
@@ -62,9 +144,8 @@ class PlaybackVoiceClient(VoiceClient):
         self._task: asyncio.Task[None] | None = None
         self._current_playback: PlaybackItem | None = None
         self._current_playback_seq: int | None = None
-        self._playback_queue = asyncio.PriorityQueue[tuple[int, int, PlaybackItem]](
-            maxsize=self.PLAYBACK_MAX_SIZE + 10
-        )
+        self._pending_playback: PlaybackItem | None = None
+        self._playback_queue = _PlaybackQueue(maxsize=self.PLAYBACK_MAX_SIZE + 10)
         self._playback_seq = count()
         self._volume: dict[str, float] = {}
         super().__init__(client, channel)
@@ -207,6 +288,36 @@ class PlaybackVoiceClient(VoiceClient):
         if self._closed:
             raise RuntimeError("playback voice client is closed")
         return self._playback_queue.qsize() >= self.PLAYBACK_MAX_SIZE
+
+    def playbacks(self, kind: str | None = None) -> list[PlaybackHandle]:
+        """Return the items of this guild in the order they play.
+
+        Args:
+            kind: Kind to keep, for example ``audio``. Every kind is returned
+                when it is None.
+
+        Returns:
+            The item playing now, the one the worker took and waits for, and the
+            queued items, in that order. Items of another kind are left out when
+            ``kind`` is given.
+
+        Raises:
+            RuntimeError: The voice client is closed.
+            ValueError: ``kind`` is given but contains whitespace only.
+        """
+        if self._closed:
+            raise RuntimeError("playback voice client is closed")
+        if kind is not None and not kind.strip():
+            raise ValueError(f"kind must not be empty, got {kind!r}")
+        items: list[PlaybackHandle] = [
+            item
+            for item in (self._current_playback, self._pending_playback)
+            if item is not None
+        ]
+        items.extend(self._playback_queue.waiting_items())
+        if kind is None:
+            return items
+        return [item for item in items if item.spec.kind == kind]
 
     def play(self, *args: Any, **kwargs: Any) -> None:
         """Forward a prepared source to the Discord player, worker only.
@@ -365,7 +476,7 @@ class PlaybackVoiceClient(VoiceClient):
         return self._volume.get(kind, 1.0)
 
     def cleanup(self) -> None:
-        """Fail the running and queued items, then release the connection.
+        """Fail the playing, waiting and queued items, then release the connection.
 
         Items killed by the connection going away are failed rather than
         cancelled: ``cancel`` reports a request of the submitter, and a reader
@@ -383,8 +494,12 @@ class PlaybackVoiceClient(VoiceClient):
             current = self._current_playback
             self._current_playback = None
             self._current_playback_seq = None
+            pending = self._pending_playback
+            self._pending_playback = None
             if current is not None:
                 self._fail_item_on_disconnect(current)
+            if pending is not None:
+                self._fail_item_on_disconnect(pending)
             while not self._playback_queue.empty():
                 _, _, item = self._playback_queue.get_nowait()
                 self._fail_item_on_disconnect(item)
@@ -504,8 +619,13 @@ class PlaybackVoiceClient(VoiceClient):
         ready_item_seq: int | None = None
         while ready_item is None or ready_item_seq is None:
             _, seq, item = await self._playback_queue.get()
-            item.preload()
-            if await self._wait_until_ready(item):
+            self._pending_playback = item
+            try:
+                item.preload()
+                ready = await self._wait_until_ready(item)
+            finally:
+                self._pending_playback = None
+            if ready:
                 ready_item = item
                 ready_item_seq = seq
             else:
